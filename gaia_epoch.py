@@ -297,10 +297,9 @@ def plot_fit(df, fit, title=''):
     # residuals vs time (averaged per transit to reduce clutter)
     ax2 = fig.add_subplot(2, 2, 3)
     year = df['t'] + T_REF
-    g = pd.DataFrame({'yr': year, 'r5': fit['resid_5p'], 'orb': fit['orbit_al'],
+    g = pd.DataFrame({'yr': year, 'r5': fit['resid_5p'],
                       'rk': fit['resid_orbit'], 'tr': df['transit_id']}).groupby('tr').mean()
     ax2.plot(g['yr'], g['r5'], 'o', ms=3, color='0.5', label='no-planet residuals')
-    ax2.plot(g['yr'], g['orb'], '.', ms=4, color='C3', label='orbit model (along scan)')
     ax2.plot(g['yr'], g['rk'] - 3 * np.std(g['r5']), 'o', ms=3, color='C0',
              label='planet-model residuals (offset)')
     ax2.set(xlabel='Year', ylabel='Along-scan residual (mas)\n(transit means)')
