@@ -10,6 +10,7 @@ used in ESA's notebooks (esa/gaia-bhthree, esa/gaia-supdate):
 with X = cos E - e, Y = sqrt(1-e^2) sin E.  For fixed (P, e, T0) this is linear in 9 numbers.
 """
 import os
+import re
 import urllib.request
 import zipfile
 
@@ -23,6 +24,7 @@ from scipy.optimize import brentq, minimize
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(HERE, 'data')
 PRERELEASE_XML = os.path.join(DATA_DIR, 'GAIA_DR4_PRERELEASE_EPOCH_ASTROMETRY_RAW.xml')
+DR4_DIR = os.path.join(DATA_DIR, 'dr4')   # local copies of everything fetched from the DR4 archive
 PRERELEASE_URL = ('https://anonftp.cosmos.esa.int/pub/GAIA_PUBLIC_DATA/Gaia_DR4/dr4-prerelease/'
                   'gaia-dr4-prerelease-epoch-astrometry_2026-06-26.zip')
 
@@ -88,7 +90,7 @@ def dr4_id_from_dr3(dr3_id):
     q = f"""SELECT source_id, dr3_source_id, angular_distance, magnitude_difference, probable_match
             FROM gaiadr4.dr3_neighbourhood WHERE dr3_source_id = {int(dr3_id)}
             ORDER BY angular_distance"""
-    res = Gaia.launch_job(q).get_results().to_pandas()
+    res = _cached(f'DR3_NEIGHBOURHOOD_{int(dr3_id)}', lambda: Gaia.launch_job(q).get_results()).to_pandas()
     good = res[res['probable_match'].astype(bool)]
     if len(good) == 0:
         raise ValueError(f'No probable DR4 match for DR3 {dr3_id}:\n{res}')
@@ -100,7 +102,7 @@ def dr4_id_from_dr3(dr3_id):
 def dr3_id_from_name(name):
     """Star name -> Gaia DR3 source_id using SIMBAD."""
     from astroquery.simbad import Simbad
-    ids = Simbad.query_objectids(name)
+    ids = _cached('SIMBAD_IDS_' + re.sub(r'[^\w+-]', '_', name), lambda: Simbad.query_objectids(name))
     col = [c for c in ids.colnames if c.lower() == 'id'][0]
     for i in ids[col]:
         if str(i).startswith('Gaia DR3 '):
@@ -119,13 +121,51 @@ def dr4_id(star):
     return dr4_id_from_dr3(dr3_id_from_name(star) if isinstance(star, str) else int(star))
 
 
+def _retry(func, tries=5, wait=30):
+    """Call func(), retrying on dropped connections / busy archive (common around the DR4 release)."""
+    import http.client
+    import time
+    import requests
+    for k in range(tries):
+        try:
+            return func()
+        except (requests.exceptions.RequestException, http.client.HTTPException, ConnectionError) as err:
+            if k == tries - 1:
+                raise
+            print(f'Gaia archive: {type(err).__name__}, retrying in {wait} s ({k + 1}/{tries - 1})')
+            time.sleep(wait)
+
+
+def _cached(name, fetch):
+    """Read data/dr4/<name>.ecsv if present; otherwise fetch() from the archive (with retries) and save it there."""
+    path = os.path.join(DR4_DIR, name + '.ecsv')
+    if os.path.exists(path):
+        return Table.read(path)
+    tab = _retry(fetch)
+    os.makedirs(DR4_DIR, exist_ok=True)
+    tab.write(path)
+    return tab
+
+
 def dr4_datalink(sid, retrieval_type):
     """One Gaia DR4 DataLink product (e.g. 'EPOCH_PHOTOMETRY') for one DR4 source_id, as an astropy Table."""
-    from astroquery.gaia import Gaia
-    files = Gaia.load_data(ids=[sid], data_release='Gaia DR4', retrieval_type=retrieval_type,
-                           data_structure='DATAMODEL_GAIA', format='votable')
-    tab = list(files.values())[0][0].to_table()
-    return tab[tab['source_id'] == sid]
+    def fetch():
+        from astroquery.gaia import Gaia
+        files = Gaia.load_data(ids=[sid], data_release='Gaia DR4', retrieval_type=retrieval_type,
+                               data_structure='DATAMODEL_GAIA', format='votable')
+        tab = list(files.values())[0][0].to_table()
+        return tab[tab['source_id'] == sid]
+    return _cached(f'{retrieval_type}_{sid}', fetch)
+
+
+def dr4_nss_orbit(sid):
+    """Rows of gaiadr4.nss_two_body_orbit for one DR4 source_id (possibly none, or several solution types)."""
+    def fetch():
+        from astroquery.gaia import Gaia
+        return Gaia.launch_job(f"""SELECT source_id, solution_type, significance, period, eccentricity,
+            semi_major_axis, inclination, pos_ascending_node, arg_periastron, parallax, mass_function
+            FROM gaiadr4.nss_two_body_orbit WHERE source_id = {int(sid)}""").get_results()
+    return _cached(f'NSS_TWO_BODY_ORBIT_{sid}', fetch)
 
 
 def load_epochs(star, source='prerelease'):
@@ -200,6 +240,16 @@ def load_xp_spectrum(sid):
     row = {c: (np.asarray(tab[c][0]) if tab[c].dtype == object else tab[c][0]) for c in tab.colnames}
     spec, wl = calibrate(pd.DataFrame([row]), save_file=False)
     return pd.DataFrame({'wavelength_nm': wl, 'flux': spec['flux'].iloc[0], 'flux_err': spec['flux_error'].iloc[0]})
+
+
+def load_lc_and_spectra(sid):
+    """All four DR4 products for one source: dict(lc, rv, rvs, xp); xp is None if GaiaXPy is not installed."""
+    out = dict(lc=load_light_curve(sid), rv=load_epoch_rv(sid), rvs=load_rvs_spectrum(sid), xp=None)
+    try:
+        out['xp'] = load_xp_spectrum(sid)
+    except ImportError:
+        print('GaiaXPy not installed: skipping the BP/RP spectrum')
+    return out
 
 
 # ----------------------------------------------------------------------------------------------
