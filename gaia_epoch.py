@@ -1,4 +1,4 @@
-"""Small helpers to play with Gaia DR4 epoch astrometry (pre-release now, full DR4 from 2 Dec 2026).
+"""Small helpers to play with Gaia DR4 epoch astrometry (pre-release or full DR4), plus DR4 light curves and spectra.
 
 Column names follow the draft Gaia DR4 data model (section 3.1, epoch_astrometry) and the
 pre-release file GAIA_DR4_PRERELEASE_EPOCH_ASTROMETRY_RAW.xml.  The along-scan model is the one
@@ -83,10 +83,7 @@ def _read_prerelease():
 
 
 def dr4_id_from_dr3(dr3_id):
-    """DR3 source_id -> DR4 source_id via the official gaiadr4.dr3_neighbourhood table.
-
-    CHECK ON RELEASE DAY: table/column names are from the draft DR4 data model (section 7.3).
-    """
+    """DR3 source_id -> DR4 source_id via the official gaiadr4.dr3_neighbourhood table."""
     from astroquery.gaia import Gaia
     q = f"""SELECT source_id, dr3_source_id, angular_distance, magnitude_difference, probable_match
             FROM gaiadr4.dr3_neighbourhood WHERE dr3_source_id = {int(dr3_id)}
@@ -111,13 +108,33 @@ def dr3_id_from_name(name):
     raise ValueError(f'No Gaia DR3 id found in SIMBAD for {name}')
 
 
+def dr4_id(star):
+    """Name or DR3 source_id -> DR4 source_id.
+
+    Pre-release names map straight to their DR4 source_id (unchanged in DR4). Other names are resolved
+    to a DR3 id via SIMBAD; DR3 ids are mapped to DR4 via gaiadr4.dr3_neighbourhood.
+    """
+    if star in PRERELEASE_NAMES:
+        return PRERELEASE_NAMES[star]
+    return dr4_id_from_dr3(dr3_id_from_name(star) if isinstance(star, str) else int(star))
+
+
+def dr4_datalink(sid, retrieval_type):
+    """One Gaia DR4 DataLink product (e.g. 'EPOCH_PHOTOMETRY') for one DR4 source_id, as an astropy Table."""
+    from astroquery.gaia import Gaia
+    files = Gaia.load_data(ids=[sid], data_release='Gaia DR4', retrieval_type=retrieval_type,
+                           data_structure='DATAMODEL_GAIA', format='votable')
+    tab = list(files.values())[0][0].to_table()
+    return tab[tab['source_id'] == sid]
+
+
 def load_epochs(star, source='prerelease'):
     """Return a tidy DataFrame of along-scan epoch astrometry for one star.
 
     star   : name (e.g. 'Gaia-4') or source_id.
              source='prerelease' -> the DR4 source_id as listed on the pre-release page.
-             source='dr4'        -> a Gaia DR3 source_id (or a name, resolved via SIMBAD);
-                                    it is mapped to DR4 via gaiadr4.dr3_neighbourhood.
+             source='dr4'        -> a pre-release name, another name (resolved via SIMBAD), or a
+                                    Gaia DR3 source_id (mapped to DR4 via gaiadr4.dr3_neighbourhood).
     Columns: t (yr since J2017.5), psi (deg), w (mas), w_err (mas), plx_factor.
     """
     if source == 'prerelease':
@@ -127,17 +144,62 @@ def load_epochs(star, source='prerelease'):
         if len(tab) == 0:
             raise ValueError(f'{star} is not one of the 12 pre-release sources')
     elif source == 'dr4':
-        # ---- CHECK ON RELEASE DAY: release name / DataLink options from the draft data model ----
-        from astroquery.gaia import Gaia
-        dr3 = dr3_id_from_name(star) if isinstance(star, str) else int(star)
-        sid = dr4_id_from_dr3(dr3)
-        files = Gaia.load_data(ids=[sid], data_release='Gaia DR4', retrieval_type='EPOCH_ASTROMETRY',
-                               data_structure='RAW', format='votable')
-        tab = list(files.values())[0][0].to_table()
-        tab = tab[tab['source_id'] == sid]
+        tab = dr4_datalink(dr4_id(star), 'EPOCH_ASTROMETRY')
     else:
         raise ValueError("source must be 'prerelease' or 'dr4'")
     return tidy_epochs(tab)
+
+
+# ----------------------------------------------------------------------------------------------
+# DR4 light curves and spectra (DataLink; conventions from the GDR4 data model, chapter 25)
+# ----------------------------------------------------------------------------------------------
+JD_ZERO = 2455197.5   # epoch photometry / RV times are BJD(TCB) - 2455197.5 (days)
+
+
+def load_light_curve(sid):
+    """DR4 epoch photometry -> long DataFrame (band, bjd, mag, mag_err, flux, flux_err), one row per transit."""
+    tab = dr4_datalink(sid, 'EPOCH_PHOTOMETRY')
+    parts = []
+    for b in ['g', 'bp', 'rp']:
+        flux, err = _flt(tab[f'{b}_flux']), _flt(tab[f'{b}_flux_error'])
+        parts.append(pd.DataFrame({'band': b.upper(), 'bjd': _flt(tab[f'{b}_obs_time']) + JD_ZERO,
+                                   'mag': _flt(tab[f'{b}_mag']), 'mag_err': 2.5 / np.log(10) * err / flux,
+                                   'flux': flux, 'flux_err': err}))
+    return pd.concat(parts, ignore_index=True).dropna().sort_values(['band', 'bjd']).reset_index(drop=True)
+
+
+def load_epoch_rv(sid):
+    """DR4 per-transit RVS radial velocities (barycentric, km/s); only rows with rv_validity_flag == True."""
+    tab = dr4_datalink(sid, 'EPOCH_PARAMETERS_RVS_SINGLE')
+    df = pd.DataFrame({'transit_id': np.asarray(tab['transit_id']), 'bjd': _flt(tab['obs_time_rv']) + JD_ZERO,
+                       'rv': _flt(tab['radial_velocity']), 'rv_err': _flt(tab['radial_velocity_error']),
+                       'outlier_status': np.ma.filled(tab['outlier_status'], -1),
+                       'valid': np.ma.filled(tab['rv_validity_flag'], False).astype(bool)})
+    return df[df['valid']].drop(columns='valid').dropna().sort_values('bjd').reset_index(drop=True)
+
+
+def load_rvs_spectrum(sid):
+    """DR4 mean RVS spectrum (normalised flux, mostly rest frame); wavelength = 846 + 0.025 i nm."""
+    tab = dr4_datalink(sid, 'MEAN_SPECTRUM_RVS')
+    if len(tab) == 0:
+        return None
+    flux = _flt(tab['flux'][0])
+    return pd.DataFrame({'wavelength_nm': 846.0 + 0.025 * np.arange(len(flux)),
+                         'flux': flux, 'flux_err': _flt(tab['flux_error'][0])})
+
+
+def load_xp_spectrum(sid):
+    """DR4 mean BP/RP spectrum, externally calibrated and sampled with GaiaXPy (pip install gaiaxpy).
+
+    Returns a DataFrame (wavelength_nm, flux, flux_err) in W m^-2 nm^-1, or None if there is no XP spectrum.
+    """
+    from gaiaxpy import calibrate
+    tab = dr4_datalink(sid, 'MEAN_SPECTRUM_XP')
+    if len(tab) == 0:
+        return None
+    row = {c: (np.asarray(tab[c][0]) if tab[c].dtype == object else tab[c][0]) for c in tab.colnames}
+    spec, wl = calibrate(pd.DataFrame([row]), save_file=False)
+    return pd.DataFrame({'wavelength_nm': wl, 'flux': spec['flux'].iloc[0], 'flux_err': spec['flux_error'].iloc[0]})
 
 
 # ----------------------------------------------------------------------------------------------
@@ -320,5 +382,36 @@ def plot_fit(df, fit, title=''):
     ax3.set(xlabel=r'$\Delta\alpha^*$ (mas)', ylabel=r'$\Delta\delta$ (mas)', aspect='equal')
     ax3.invert_xaxis()
     ax3.legend(fontsize=8)
+    fig.tight_layout()
+    return fig
+
+
+def plot_lc_and_spectra(lc, rv, rvs, xp, title=''):
+    """G/BP/RP light curve, epoch RVs, mean RVS spectrum and mean XP spectrum (any of them may be None/empty)."""
+    fig, ax = plt.subplots(2, 2, figsize=(13, 7.5))
+    a = ax[0, 0]
+    for band, col in [('G', 'k'), ('BP', 'C0'), ('RP', 'C3')]:
+        d = lc[lc['band'] == band]
+        a.errorbar(d['bjd'] - 2450000, d['mag'] - d['mag'].median(), d['mag_err'], fmt='o', ms=2.5, color=col,
+                   label=f"{band} (median {d['mag'].median():.2f})")
+    a.invert_yaxis()
+    a.set(xlabel='BJD $-$ 2450000', ylabel='mag $-$ median', title=title)
+    a.legend(fontsize=8)
+
+    a = ax[0, 1]
+    if len(rv):
+        a.errorbar(rv['bjd'] - 2450000, rv['rv'], rv['rv_err'], fmt='o', ms=3, color='k')
+    a.set(xlabel='BJD $-$ 2450000', ylabel='RVS epoch RV (km/s)', title=f'{len(rv)} valid RVS epochs')
+
+    a = ax[1, 0]
+    if rvs is not None:
+        a.plot(rvs['wavelength_nm'], rvs['flux'], 'k', lw=0.7)
+    a.set(xlabel='Wavelength (nm)', ylabel='Normalised flux', title='Mean RVS spectrum')
+
+    a = ax[1, 1]
+    if xp is not None:
+        a.plot(xp['wavelength_nm'], xp['flux'], 'k', lw=0.8)
+        a.fill_between(xp['wavelength_nm'], xp['flux'] - xp['flux_err'], xp['flux'] + xp['flux_err'], color='0.7')
+    a.set(xlabel='Wavelength (nm)', ylabel=r'Flux (W m$^{-2}$ nm$^{-1}$)', title='Mean BP/RP spectrum (GaiaXPy)')
     fig.tight_layout()
     return fig
